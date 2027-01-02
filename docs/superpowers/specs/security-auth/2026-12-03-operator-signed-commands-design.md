@@ -145,18 +145,40 @@ records that primitive next to each type, and a type whose handler changes gets 
     device on the customer's network. The tier table reads the payload's method for these two types:
     no method means `GET`, and any value that is not exactly `GET` or `HEAD` is Tier A.
   - Time: `time_apply_policy`, `time_set_timezone`, `time_resync` (the clock protects expiry, §3).
+  - Package repair: `repair_package`, which installs the winget package and version that the payload
+    names.
+- **Tier A for some payloads only.** Like the HTTP checks, these types are tiered by the payload.
+  The condition is part of the tier table, and a value the table does not know is Tier A:
+
+  | Type | Tier A when | Why | Otherwise |
+  |---|---|---|---|
+  | `verify_packages` | `outcomeVerification` is 1 or more | It can restore a package, which runs an install as SYSTEM | Tier C |
+  | `security_scan` | `autoQuarantine` is true | It moves the files that match, and the payload chooses the paths and the rule sets | Tier C |
+  | `hyperv_vm_state` | `targetState` is `start` or `resume` | It starts a virtual machine, as `start_service` starts a service | Tier B for `stop`, `force_stop`, `pause` and `save` |
+  | `mssql_verify` | The payload has a `providerConfig`, or a `backupFile` without a snapshot id | SQL Server opens a file from a path or a storage place that the payload chooses | Tier C |
+
+  A scheduled `security_scan` with `autoQuarantine` has no rule type in v1, so it is refused under
+  `enforce`. Scheduled scans run without it there, and an operator approves the quarantine.
 - **Tier B, unsigned in v1 (availability only):** reboot/shutdown/lock family (including
   `reboot_safe_mode`), `stop_service`, kill process, `support_end`, cancel commands. Availability
   here means the device restarts, or a service or process stops; a Tier B handler never alters,
   moves, destroys or sends data. Stated limit: stopping a service, killing a process or booting to
   safe mode can switch off security tools for a while; it cannot run code or install anything in
   their place. None of these stores a lasting setting: the agent clears the safe-mode boot flag when
-  it starts in safe mode.
+  it starts in safe mode. `wake_on_lan` is here too: it only sends wake packets, but to an IPv4
+  address that the payload chooses, so the server can power on other computers (stated limit).
 - **Tier C, unsigned:** reads and telemetry, including the two HTTP checks with `GET` or `HEAD`.
   Reads of secrets (for example `encryption_collect_keys`) stay Tier C in v1, with the other
   confidentiality reads (Non-goals).
 
-The plan finalizes the list by walking the registry; when unsure, Tier A.
+**Watchdog failover commands** do not go through `handlerRegistry`: the watchdog has its own switch
+(`agent/cmd/breeze-watchdog/main.go`). They get their own rows in `tiers.go`, and a unit test fails
+on a case of that switch without a row. `update_agent` and `update_watchdog` are Tier A and follow
+§4, which the watchdog checks itself from the pinned state. `start_agent` and `restart_agent` are
+Tier B, because they start only Breeze's own agent. `collect_diagnostics` is Tier C.
+
+The plan finalizes the list by walking the registry and the watchdog's switch, and follows each
+handler to what it does with the payload, including optional flags; when unsure, Tier A.
 
 **Settings that arrive with the heartbeat** have no command type, so they get their own table in
 `tiers.go`: one row for every `configUpdate` key that `applyConfigUpdate` reads and for every other
@@ -174,6 +196,10 @@ field without a row, and an unknown key is Tier A. Placement by the same rule as
 | `rebind`, `containment`, `upgradeTo`, `helperUpgradeTo`, `watchdogUpgradeTo` | Tier A: identity, containment (§6) and binaries (§4) |
 | `monitoring_settings` | Tier A when any watch has `auto_restart` on, because the server chooses the name of the service that is started. Without it, none: chooses what the agent watches |
 | `hardware_monitoring_settings`, `event_log_settings`, `warranty_settings`, `workload_inventory_settings`, `policy_registry_state_probes`, `policy_config_state_probes` | None: choose what the agent collects |
+
+`maybeAutoRestart` (`agent/internal/monitoring/monitor.go`) restarts a service later without a new
+command, so there is nothing to check at that moment. The agent therefore refuses the whole
+`monitoring_settings` block when a watch has `auto_restart` on and no rule covers the block.
 
 The plan places the remaining keys and fields the same way; until a row exists, the test fails.
 `applyConfigUpdate` accepts most keys in two spellings (`patch_source_settings` and
@@ -546,9 +572,10 @@ The approval field is stripped before the handler runs.
 
 **Sessions** (`terminal_start`, `start_desktop`, `desktop_stream_start`, `tunnel_open`): the
 whole start payload is hashed (shell, offer/ICE servers, target host:port), expiry at most 2 minutes,
-and the agent enforces a maximum session length and idle timeout. Data frames are accepted only for
-an approved, live session. Stated limit: the server relays session traffic and can inject into an
-open session; phase 2 adds an end-to-end session key bound in the envelope.
+and the agent enforces a maximum session length and idle timeout. Data frames (`terminal_data`,
+`desktop_input`, `tunnel_data`) carry no approval of their own and are accepted only for an
+approved, live session. Stated limit: the server relays session traffic and can inject into an open
+session; phase 2 adds an end-to-end session key bound in the envelope.
 
 ### 7. Server side
 
@@ -629,7 +656,11 @@ keeps running (Goals 3 and 4).
      the right identity whose object URL is on another bucket, a restore whose manifest has another
      digest, a Homebrew name with a tap, and a short Homebrew name that resolves to a third-party tap.
    - Both HTTP checks need no approval with `GET`, `HEAD` or no method; `POST` and `PUT` do.
-   - `monitoring_settings` needs a rule only when a watch has `auto_restart` on.
+   - `monitoring_settings` needs a rule only when a watch has `auto_restart` on. Without the rule the
+     whole block is reported (refused from wave 8), so no later restart comes from it.
+   - `verify_packages` needs no approval without `outcomeVerification` or with 0, and needs one with
+     1 or more. `security_scan`, `hyperv_vm_state` and `mssql_verify` have the same pair of cases.
+   - Every case of the watchdog's command switch has a row in the tier table.
 5. Standing rules + the five producers and the Tier A heartbeat settings. Tests include a valid rule
    signed for another organization, for another device ID, and for this device ID with another
    hostname: each is reported (refused from wave 8), for a command and for a settings block. A rule
